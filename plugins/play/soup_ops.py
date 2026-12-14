@@ -1,16 +1,18 @@
 """海龟汤对局的状态存取与文本拼装。
 
-所有读写都显式接收 ``AsyncSession``，调用方负责开启会话与处理异常；
-``get_active_soup`` 会把超时的对局顺手标成 ``expired``。
+所有读写都显式接收 ``AsyncSession``，调用方负责开启会话与处理异常；同一会话
+的读改写用进程内锁串行化，超时/结束都用条件更新落库，避免并发时互相覆盖。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections import defaultdict
 from datetime import datetime, timedelta
 
 from nonebot_plugin_orm import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from .content import SoupCard
 from .models import (
@@ -23,21 +25,37 @@ from .models import (
 )
 
 __all__ = [
+    "RETRY_WINDOW_MINUTES",
     "finish_soup",
     "format_soup_end",
     "format_soup_start",
     "format_soup_status",
     "get_active_soup",
+    "get_recent_finished_soup",
     "hints_of",
     "recent_card_keys",
     "start_soup",
 ]
+
+RETRY_WINDOW_MINUTES = 10
+"""一局结束后这段时间内，soup_end / soup_status 仍能取回本局结果（幂等重试）。"""
 
 _OUTCOME_TO_STATUS = {
     "solved": STATUS_SOLVED,
     "reveal": STATUS_REVEALED,
     "cancel": STATUS_CANCELLED,
 }
+
+_SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def _lock_for(session_id: str) -> asyncio.Lock:
+    return _SESSION_LOCKS[session_id]
+
+
+def _ttl(ttl_minutes: int) -> timedelta:
+    #  配置被改成 0 或负数时按最短 1 分钟算，避免新开的局下一轮就过期
+    return timedelta(minutes=max(ttl_minutes, 1))
 
 
 def hints_of(row: SoupSession) -> list[str]:
@@ -58,15 +76,14 @@ def _elapsed_text(started_at: datetime, now: datetime) -> str:
     return f"{minutes // 60} 小时 {minutes % 60} 分钟"
 
 
-async def get_active_soup(
+async def _find_active(
     session: AsyncSession,
     session_id: str,
     *,
-    ttl_minutes: int = 120,
-    now: datetime | None = None,
+    ttl_minutes: int,
+    now: datetime,
 ) -> SoupSession | None:
-    """返回会话里进行中的一局；超过 TTL 的会被标记过期并视为没有。"""
-    moment = now or datetime.now()
+    """不加锁的内部版本：查进行中的一局，超时的用条件更新标成过期。"""
     stmt = (
         select(SoupSession)
         .where(
@@ -79,10 +96,54 @@ async def get_active_soup(
     row = (await session.execute(stmt)).scalars().first()
     if row is None:
         return None
-    if moment - row.started_at > timedelta(minutes=ttl_minutes):
-        row.status = STATUS_EXPIRED
-        row.ended_at = moment
+    if now - row.started_at > _ttl(ttl_minutes):
+        await session.execute(
+            update(SoupSession)
+            .where(SoupSession.id == row.id, SoupSession.status == STATUS_ACTIVE)
+            .values(status=STATUS_EXPIRED, ended_at=now)
+        )
         await session.commit()
+        return None
+    return row
+
+
+async def get_active_soup(
+    session: AsyncSession,
+    session_id: str,
+    *,
+    ttl_minutes: int = 120,
+    now: datetime | None = None,
+) -> SoupSession | None:
+    """返回会话里进行中的一局；超过 TTL 的会被标记过期并视为没有。"""
+    moment = now or datetime.now()
+    async with _lock_for(session_id):
+        return await _find_active(
+            session, session_id, ttl_minutes=ttl_minutes, now=moment
+        )
+
+
+async def get_recent_finished_soup(
+    session: AsyncSession,
+    session_id: str,
+    *,
+    window_minutes: int = RETRY_WINDOW_MINUTES,
+    now: datetime | None = None,
+) -> SoupSession | None:
+    """取最近一场在窗口内结束的对局，供 soup_end / soup_status 幂等重试。"""
+    moment = now or datetime.now()
+    stmt = (
+        select(SoupSession)
+        .where(
+            SoupSession.session_id == session_id,
+            SoupSession.ended_at.is_not(None),
+        )
+        .order_by(SoupSession.ended_at.desc(), SoupSession.id.desc())
+        .limit(1)
+    )
+    row = (await session.execute(stmt)).scalars().first()
+    if row is None or row.ended_at is None:
+        return None
+    if moment - row.ended_at > timedelta(minutes=max(window_minutes, 1)):
         return None
     return row
 
@@ -118,27 +179,28 @@ async def start_soup(
 ) -> tuple[SoupSession, bool]:
     """开始一局；已有进行中的一局时不覆盖，返回 ``(已有对局, False)``。"""
     moment = now or datetime.now()
-    active = await get_active_soup(
-        session, session_id, ttl_minutes=ttl_minutes, now=moment
-    )
-    if active is not None:
-        return active, False
-    row = SoupSession(
-        session_id=session_id,
-        card_key=card_key,
-        source=source,
-        surface=card.surface,
-        truth=card.truth,
-        hints=json.dumps(list(card.hints), ensure_ascii=False),
-        status=STATUS_ACTIVE,
-        started_by=starter_key,
-        started_by_name=starter_name,
-        started_at=moment,
-    )
-    session.add(row)
-    await session.commit()
-    await session.refresh(row)
-    return row, True
+    async with _lock_for(session_id):
+        active = await _find_active(
+            session, session_id, ttl_minutes=ttl_minutes, now=moment
+        )
+        if active is not None:
+            return active, False
+        row = SoupSession(
+            session_id=session_id,
+            card_key=card_key,
+            source=source,
+            surface=card.surface,
+            truth=card.truth,
+            hints=json.dumps(list(card.hints), ensure_ascii=False),
+            status=STATUS_ACTIVE,
+            started_by=starter_key,
+            started_by_name=starter_name,
+            started_at=moment,
+        )
+        session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return row, True
 
 
 async def finish_soup(
@@ -148,12 +210,18 @@ async def finish_soup(
     *,
     now: datetime | None = None,
 ) -> SoupSession:
-    """结束一局；未知的 outcome 按 ``revealed`` 处理。"""
-    row.status = _OUTCOME_TO_STATUS.get(outcome, STATUS_REVEALED)
-    row.ended_at = now or datetime.now()
-    session.add(row)
-    await session.commit()
-    return row
+    """结束一局：只改写仍处于 active 的记录，重复或并发调用不覆盖首次结果。"""
+    moment = now or datetime.now()
+    status = _OUTCOME_TO_STATUS.get(outcome, STATUS_REVEALED)
+    async with _lock_for(row.session_id):
+        await session.execute(
+            update(SoupSession)
+            .where(SoupSession.id == row.id, SoupSession.status == STATUS_ACTIVE)
+            .values(status=status, ended_at=moment)
+        )
+        await session.commit()
+        await session.refresh(row)
+        return row
 
 
 def _hints_lines(row: SoupSession) -> str:
@@ -187,12 +255,17 @@ def format_soup_status(row: SoupSession, *, now: datetime | None = None) -> str:
 
 
 def format_soup_end(row: SoupSession) -> str:
-    """soup_end 工具返回：提示模型把汤底讲给群友。"""
+    """soup_end 工具返回：仅已猜出/已公布时给出汤底；取消的局不泄露答案。"""
     moment = row.ended_at or datetime.now()
+    if row.status == STATUS_CANCELLED:
+        return (
+            f"本局已取消（用时 {_elapsed_text(row.started_at, moment)}）。\n"
+            f"汤面：{row.surface}\n"
+            "这局不再公布汤底，也不需要继续主持；想玩的话可以重新开一局。"
+        )
     label = {
         STATUS_SOLVED: "已猜出",
         STATUS_REVEALED: "已公布",
-        STATUS_CANCELLED: "已取消",
     }.get(row.status, "已结束")
     return (
         f"本局{label}（用时 {_elapsed_text(row.started_at, moment)}）。\n"

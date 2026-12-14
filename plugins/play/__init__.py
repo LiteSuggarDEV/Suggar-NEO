@@ -11,6 +11,7 @@ from nonebot.plugin import PluginMetadata, require
 require("nonebot_plugin_orm")
 require("nonebot_plugin_localstore")
 require("nonebot_plugin_value")
+require("amrita.plugins.chat")
 
 from . import hooks, models, tools
 

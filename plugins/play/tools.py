@@ -28,6 +28,7 @@ from .soup_ops import (
     format_soup_start,
     format_soup_status,
     get_active_soup,
+    get_recent_finished_soup,
     recent_card_keys,
     start_soup,
 )
@@ -102,7 +103,7 @@ DAILY_FISH_DEF = FunctionDefinitionSchema(
     description=(
         "查看当前发言用户自己的「今日鱼」，第一次调用时顺手开出当天的这一条（每人每天一条，重复调用结果不变）。\n"
         "重复抽到同一条会累积 EX 等级，连续重复到保底后下一次必出新。\n"
-        "view=today 查看今天的鱼与图鉴进度；view=collection 查看按稀有度分组的完整图鉴。\n"
+        "view=today 查看今天的鱼与图鉴进度；view=collection 查看按稀有度分组的完整图鉴（含未收集的鱼）。\n"
         "对方问起今日鱼、今日运势、图鉴或收集情况时调用。"
     ),
     parameters=FunctionParametersSchema(
@@ -224,9 +225,14 @@ async def soup_status(tool_ctx: ToolContext) -> str:
         row = await get_active_soup(
             session, session_id, ttl_minutes=cfg.soup_ttl_minutes
         )
-    if row is None:
-        return "当前会话没有进行中的海龟汤。"
-    return format_soup_status(row)
+        if row is not None:
+            return format_soup_status(row)
+        recent = await get_recent_finished_soup(session, session_id)
+    if recent is not None:
+        return "当前会话没有进行中的海龟汤，最近一局已结束：\n" + format_soup_end(
+            recent
+        )
+    return "当前会话没有进行中的海龟汤。"
 
 
 @on_tools(
@@ -246,9 +252,13 @@ async def soup_end(tool_ctx: ToolContext) -> str:
             session, session_id, ttl_minutes=cfg.soup_ttl_minutes
         )
         if row is None:
+            #  已结束的对局窗口内可重取结果：上一轮提交后响应丢了，重试也不至于丢答案
+            recent = await get_recent_finished_soup(session, session_id)
+            if recent is not None:
+                return format_soup_end(recent)
             return "当前会话没有进行中的海龟汤。"
-        await finish_soup(session, row, outcome)
-    return format_soup_end(row)
+        finished = await finish_soup(session, row, outcome)
+    return format_soup_end(finished)
 
 
 @on_tools(
