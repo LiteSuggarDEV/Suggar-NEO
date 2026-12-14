@@ -36,8 +36,19 @@ class FishingConfig(BaseModel):
     eco2fishing: bool = False  # 在这一次启动中会把账户所有余额转换为钓鱼积分
 
 
+class PlayConfig(BaseModel):
+    """海龟汤与今日鱼两个玩法的开关与阈值。"""
+
+    enable: bool = True
+    soup_enable: bool = True
+    soup_ttl_minutes: int = 120
+    daily_fish_enable: bool = True
+    daily_fish_pity: int = 5
+
+
 class Config(BaseModel):
     fishing: FishingConfig = FishingConfig()
+    play: PlayConfig = PlayConfig()
     reset_balance: bool = (
         False  # 在这一次启动中会按比例重置所有用户的余额（解决通货膨胀）
     )
