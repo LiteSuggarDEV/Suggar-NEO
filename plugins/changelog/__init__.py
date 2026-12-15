@@ -13,15 +13,17 @@ from collections import defaultdict
 from amrita import get_amrita_config
 from amrita.plugins.menu.models import MatcherData
 from amrita.utils.send import send_forward_msg
-from nonebot import logger, on_command, require
+from nonebot import get_driver, logger, on_command, require
 from nonebot.adapters.onebot.v11 import (
     Bot,
     GroupMessageEvent,
+    Message,
     MessageEvent,
     MessageSegment,
     PrivateMessageEvent,
 )
 from nonebot.matcher import Matcher
+from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import to_me
 
@@ -30,12 +32,15 @@ require("nonebot_plugin_localstore")
 require("menu")
 
 from nonebot_plugin_orm import get_session
+from sqlalchemy import select
 
+from .models import ChangelogEntryModel
 from .ops import (
     format_entry,
     get_last_shown,
     get_latest_entry,
     load_local_entries,
+    load_local_title,
     mark_shown,
     sync_entries,
 )
@@ -43,7 +48,7 @@ from .ops import (
 __plugin_meta__ = PluginMetadata(
     type="application",
     name="更新日志",
-    description="查看最近的更新公告",
+    description="查看与发布最近的更新公告",
     usage="/changelog（或 /更新日志）",
 )
 
@@ -75,11 +80,17 @@ def dedup_scope(event: MessageEvent) -> tuple[str, str]:
         MatcherData(
             name="更新日志",
             description="查看最近的更新公告",
-            usage="/changelog",
+            usage="/changelog 查看最新公告；/changelog publish 发布本地文件里的公告（管理员）",
         )
     ),
 ).handle()
-async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
+async def _(
+    bot: Bot, event: MessageEvent, matcher: Matcher, args: Message = CommandArg()
+):
+    if args.extract_plain_text().strip().lower() == "publish":
+        await _publish(event, matcher)
+        return
+
     group_id, user_id = dedup_scope(event)
     async with _SESSION_LOCKS[(group_id, user_id)]:
         entries = load_local_entries()
@@ -94,6 +105,7 @@ async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
                 return
             entry_key = latest.entry_key
             text = format_entry(latest)
+            title = load_local_title()
 
         try:
             await send_forward_msg(
@@ -101,15 +113,34 @@ async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
                 event,
                 get_amrita_config().bot_name,
                 str(event.self_id),
-                [MessageSegment.text(text)],
+                [MessageSegment.text(title), MessageSegment.text(text)],
             )
         except Exception as exc:
-            logger.warning(f"更新日志合并转发失败，降级为纯文本：{exc!r}")
-            try:
-                await bot.send(event, text)
-            except Exception as exc2:
-                logger.error(f"更新日志发送失败：{exc2!r}")
-                return
+            #  转发可能已经送达、只是回执超时，这里不再补发纯文本，避免重复；
+            #  不写已展示标记，下一次触发会重试
+            logger.warning(f"更新日志合并转发失败，未标记已展示：{exc!r}")
+            return
 
         async with get_session() as session:
             await mark_shown(session, group_id, user_id, entry_key)
+
+
+async def _publish(event: MessageEvent, matcher: Matcher) -> None:
+    """管理员把 localstore 配置目录下的 changelog.json 同步发布进数据库。"""
+    if str(event.get_user_id()) not in get_driver().config.superusers:
+        await matcher.finish("仅管理员可以发布更新日志。")
+        return
+    entries = load_local_entries()
+    async with get_session() as session:
+        added, updated = await sync_entries(session, entries)
+        latest = await get_latest_entry(session)
+        total = len(
+            (await session.execute(select(ChangelogEntryModel))).scalars().all()
+        )
+    if latest is None:
+        await matcher.finish("没有可发布的更新日志，请检查 changelog.json。")
+        return
+    await matcher.finish(
+        f"更新日志已发布（新增 {added} 条，更新 {updated} 条，共 {total} 条）。\n"
+        f"当前最新：\n{format_entry(latest)}"
+    )

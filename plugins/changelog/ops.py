@@ -34,6 +34,20 @@ def ensure_local_file() -> None:
         logger.warning(f"写入更新日志文件失败：{exc!r}")
 
 
+def load_local_title() -> str:
+    """读取 localstore 配置目录下更新日志的标题；缺失或异常时用默认标题。"""
+    ensure_local_file()
+    try:
+        raw = json.loads(CHANGELOG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return CHANGELOG_TITLE
+    if isinstance(raw, dict):
+        title = str(raw.get("title") or "").strip()
+        if title:
+            return title
+    return CHANGELOG_TITLE
+
+
 def load_local_entries() -> list[ChangelogEntry]:
     """读取 localstore 配置目录下的更新公告；文件缺失时先生成默认内容。"""
     ensure_local_file()
@@ -43,15 +57,30 @@ def load_local_entries() -> list[ChangelogEntry]:
         logger.warning(f"读取更新日志文件失败：{exc!r}")
         return []
     if not isinstance(raw, dict):
+        logger.warning("更新日志文件根节点不是对象，已忽略")
+        return []
+    raw_entries = raw.get("entries")
+    if raw_entries is None:
+        return []
+    if not isinstance(raw_entries, list):
+        logger.warning("更新日志文件的 entries 不是数组，已忽略")
         return []
     entries: list[ChangelogEntry] = []
-    for item in raw.get("entries") or []:
+    for index, item in enumerate(raw_entries):
         if not isinstance(item, dict):
+            logger.warning(f"更新日志第 {index + 1} 条不是对象，已跳过")
             continue
         date = str(item.get("date") or "").strip()
         if not date:
+            logger.warning(f"更新日志第 {index + 1} 条缺少 date，已跳过")
             continue
-        lines = [str(line).strip() for line in item.get("items") or []]
+        raw_items = item.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            logger.warning(f"更新日志「{date}」的 items 不是数组，已忽略其条目")
+            raw_items = []
+        lines = [str(line).strip() for line in raw_items]
         entries.append(
             ChangelogEntry(
                 date=date,
@@ -62,15 +91,18 @@ def load_local_entries() -> list[ChangelogEntry]:
     return entries
 
 
-async def sync_entries(session: AsyncSession, entries: list[ChangelogEntry]) -> None:
-    """把本地条目按日期同步进数据库（新增或更新）。"""
+async def sync_entries(
+    session: AsyncSession, entries: list[ChangelogEntry]
+) -> tuple[int, int]:
+    """把本地条目按日期同步进数据库（新增或更新），返回 (新增数, 更新数)。"""
     if not entries:
-        return
+        return 0, 0
     rows = {
         row.entry_key: row
         for row in (await session.execute(select(ChangelogEntryModel))).scalars()
     }
-    changed = False
+    added = 0
+    updated = 0
     for entry in entries:
         payload = json.dumps(entry.items, ensure_ascii=False)
         row = rows.get(entry.date)
@@ -83,13 +115,14 @@ async def sync_entries(session: AsyncSession, entries: list[ChangelogEntry]) -> 
                     items=payload,
                 )
             )
-            changed = True
+            added += 1
         elif row.title != entry.title or row.items != payload:
             row.title = entry.title
             row.items = payload
-            changed = True
-    if changed:
+            updated += 1
+    if added or updated:
         await session.commit()
+    return added, updated
 
 
 async def get_latest_entry(session: AsyncSession) -> ChangelogEntryModel | None:
