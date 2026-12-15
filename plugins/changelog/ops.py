@@ -143,7 +143,15 @@ def load_local_entries() -> list[ChangelogEntry]:
     return read_local_snapshot().entries
 
 
-async def _apply_sync(
+def _snapshot_digest(entries: list[ChangelogEntry]) -> str:
+    payload = json.dumps(
+        [[entry.date, entry.title, entry.items] for entry in entries],
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+async def _apply_changes(
     session: AsyncSession, entries: list[ChangelogEntry], *, prune: bool
 ) -> tuple[int, int, int]:
     rows = {
@@ -176,8 +184,6 @@ async def _apply_sync(
             if key not in present:
                 await session.delete(row)
                 removed += 1
-    if added or updated or removed:
-        await session.commit()
     return added, updated, removed
 
 
@@ -192,22 +198,45 @@ async def sync_entries(
     if not entries and not prune:
         return 0, 0, 0
     try:
-        return await _apply_sync(session, entries, prune=prune)
+        counts = await _apply_changes(session, entries, prune=prune)
     except IntegrityError:
         await session.rollback()
-        return await _apply_sync(session, entries, prune=prune)
+        counts = await _apply_changes(session, entries, prune=prune)
+    if any(counts):
+        await session.commit()
+    return counts
 
 
 async def sync_from_local(
     session: AsyncSession,
 ) -> tuple[LocalSnapshot, int, int, int]:
-    """在同步锁内读本地文件并同步进库；文件不可解析时不动数据库。"""
+    """读本地文件并同步进库；文件不可解析时不动数据库。
+
+    进程内用 _SYNC_LOCK 串行；提交前会再核对一次文件内容，多进程场景下如果
+    文件在加载后被改过（或被别的进程发布过），丢弃这份快照并重读，避免旧内容覆盖新公告。
+    """
     async with _SYNC_LOCK:
-        snapshot = read_local_snapshot()
-        if not snapshot.ok:
-            return snapshot, 0, 0, 0
-        added, updated, removed = await sync_entries(session, snapshot.entries)
-        return snapshot, added, updated, removed
+        for _ in range(3):
+            snapshot = read_local_snapshot()
+            if not snapshot.ok:
+                return snapshot, 0, 0, 0
+            try:
+                counts = await _apply_changes(session, snapshot.entries, prune=True)
+            except IntegrityError:
+                await session.rollback()
+                continue
+            check = read_local_snapshot()
+            if not check.ok or _snapshot_digest(check.entries) != _snapshot_digest(
+                snapshot.entries
+            ):
+                #  文件在同步期间变动：回滚这次写入，用新内容重来
+                await session.rollback()
+                continue
+            if any(counts):
+                await session.commit()
+            return snapshot, *counts
+        logger.warning("更新日志文件在同步期间持续变动，本次跳过同步")
+        return LocalSnapshot(False, CHANGELOG_TITLE), 0, 0, 0
 
 
 async def get_latest_entry(session: AsyncSession) -> ChangelogEntryModel | None:
