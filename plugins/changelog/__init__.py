@@ -130,7 +130,7 @@ async def _(
 async def _publish(event: MessageEvent, matcher: Matcher) -> None:
     """管理员把 localstore 配置目录下的 changelog.json 同步发布进数据库。"""
     if not await is_lp_admin_for(event):
-        await matcher.finish("仅管理员可以发布更新日志。")
+        #  非管理员静默忽略，不回复
         return
     entries = load_local_entries()
     async with get_session() as session:
