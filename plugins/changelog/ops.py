@@ -8,18 +8,16 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date as _date
-from datetime import datetime
-from typing import Any, cast
 
 from nonebot import logger
 from nonebot_plugin_orm import AsyncSession
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from suggar_utils.store import CONFIG_DIR
 
 from .content import CHANGELOG_TITLE, ChangelogEntry
-from .models import ChangelogEntryModel, ChangelogSessionState
+from .models import ChangelogEntryModel
 
 CHANGELOG_FILE = CONFIG_DIR / "changelog.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -36,15 +34,6 @@ class LocalSnapshot:
     title: str
     entries: list[ChangelogEntry] = field(default_factory=list)
     fresh: bool = False
-
-
-@dataclass(slots=True)
-class CursorState:
-    """某去重作用域当前已展示到的公告游标。"""
-
-    last_key: str = ""
-    last_digest: str = ""
-    exists: bool = False
 
 
 def ensure_local_file() -> bool:
@@ -288,100 +277,6 @@ async def query_entries(
 async def count_entries(session: AsyncSession) -> int:
     rows = (await session.execute(select(ChangelogEntryModel))).scalars().all()
     return len(rows)
-
-
-def row_digest(row: ChangelogEntryModel) -> str:
-    """公告内容指纹：标题或条目被改动后指纹会变化，用于让已展示游标失效。"""
-    payload = json.dumps(
-        [row.entry_key, row.title, entry_items(row)], ensure_ascii=False
-    )
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
-
-
-async def get_cursor(session: AsyncSession, group_id: str, user_id: str) -> CursorState:
-    """取某去重作用域当前的已展示游标。"""
-    row = await session.get(ChangelogSessionState, (group_id, user_id))
-    if row is None:
-        return CursorState()
-    return CursorState(last_key=row.last_key, last_digest=row.last_digest, exists=True)
-
-
-async def claim_shown(
-    session: AsyncSession,
-    group_id: str,
-    user_id: str,
-    entry_key: str,
-    digest: str,
-    previous: CursorState,
-) -> bool:
-    """原子认领展示权：只有游标仍等于 previous 时才推进，先占位再发送避免并发重复。"""
-    now = datetime.now()
-    if not previous.exists:
-        session.add(
-            ChangelogSessionState(
-                group_id=group_id,
-                user_id=user_id,
-                last_key=entry_key,
-                last_digest=digest,
-                updated_at=now,
-            )
-        )
-        try:
-            await session.commit()
-        except IntegrityError:
-            await session.rollback()
-            return False
-        return True
-    stmt = (
-        update(ChangelogSessionState)
-        .where(
-            ChangelogSessionState.group_id == group_id,
-            ChangelogSessionState.user_id == user_id,
-            ChangelogSessionState.last_key == previous.last_key,
-            ChangelogSessionState.last_digest == previous.last_digest,
-        )
-        .values(last_key=entry_key, last_digest=digest, updated_at=now)
-    )
-    result = cast(CursorResult[Any], await session.execute(stmt))
-    await session.commit()
-    return result.rowcount == 1
-
-
-async def revert_shown(
-    session: AsyncSession,
-    group_id: str,
-    user_id: str,
-    entry_key: str,
-    digest: str,
-    previous: CursorState,
-) -> None:
-    """发送失败时把刚认领的游标退回，下一次触发可重试。"""
-    if not previous.exists:
-        await session.execute(
-            delete(ChangelogSessionState).where(
-                ChangelogSessionState.group_id == group_id,
-                ChangelogSessionState.user_id == user_id,
-                ChangelogSessionState.last_key == entry_key,
-                ChangelogSessionState.last_digest == digest,
-            )
-        )
-        await session.commit()
-        return
-    await session.execute(
-        update(ChangelogSessionState)
-        .where(
-            ChangelogSessionState.group_id == group_id,
-            ChangelogSessionState.user_id == user_id,
-            ChangelogSessionState.last_key == entry_key,
-            ChangelogSessionState.last_digest == digest,
-        )
-        .values(
-            last_key=previous.last_key,
-            last_digest=previous.last_digest,
-            updated_at=datetime.now(),
-        )
-    )
-    await session.commit()
 
 
 def entry_items(row: ChangelogEntryModel) -> list[str]:
