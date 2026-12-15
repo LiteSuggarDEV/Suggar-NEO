@@ -32,17 +32,17 @@ require("amrita.plugins.perm")
 require("menu")
 
 from nonebot_plugin_orm import get_session
-from sqlalchemy import select
 
-from .models import ChangelogEntryModel
 from .ops import (
+    claim_shown,
+    count_entries,
     format_entry,
-    get_last_shown,
+    get_cursor,
     get_latest_entry,
     load_local_entries,
-    load_local_title,
-    mark_shown,
-    sync_entries,
+    revert_shown,
+    row_digest,
+    sync_from_local,
 )
 
 __plugin_meta__ = PluginMetadata(
@@ -87,19 +87,34 @@ def dedup_scope(event: MessageEvent) -> tuple[str, str]:
 async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
     group_id, user_id = dedup_scope(event)
     async with _SESSION_LOCKS[(group_id, user_id)]:
-        entries = load_local_entries()
         async with get_session() as session:
-            await sync_entries(session, entries)
+            snapshot, _, _, _ = await sync_from_local(session)
+            if not snapshot.ok:
+                await matcher.finish()
+                return
             latest = await get_latest_entry(session)
             if latest is None:
                 await matcher.finish()
                 return
-            if await get_last_shown(session, group_id, user_id) == latest.entry_key:
+            digest = row_digest(latest)
+            cursor = await get_cursor(session, group_id, user_id)
+            if (
+                cursor.exists
+                and cursor.last_key == latest.entry_key
+                and cursor.last_digest == digest
+            ):
                 await matcher.finish()
                 return
             entry_key = latest.entry_key
             text = format_entry(latest)
-            title = load_local_title()
+            title = snapshot.title
+            claimed = await claim_shown(
+                session, group_id, user_id, entry_key, digest, cursor
+            )
+            if not claimed:
+                #  其它进程已经认领了这次展示，避免重复发送
+                await matcher.finish()
+                return
 
         try:
             await send_forward_msg(
@@ -111,12 +126,13 @@ async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
             )
         except Exception as exc:
             #  转发可能已经送达、只是回执超时，这里不再补发纯文本，避免重复；
-            #  不写已展示标记，下一次触发会重试
-            logger.warning(f"更新日志合并转发失败，未标记已展示：{exc!r}")
+            #  退回已认领的游标，下一次触发会重试
+            logger.warning(f"更新日志合并转发失败，已退回游标：{exc!r}")
+            async with get_session() as session:
+                await revert_shown(
+                    session, group_id, user_id, entry_key, digest, cursor
+                )
             return
-
-        async with get_session() as session:
-            await mark_shown(session, group_id, user_id, entry_key)
 
 
 async def _is_publish(event: MessageEvent) -> bool:
@@ -155,17 +171,18 @@ async def _publish(event: MessageEvent, matcher: Matcher) -> None:
     if not await is_lp_admin_for(event):
         #  非管理员静默忽略，不回复
         return
-    entries = load_local_entries()
     async with get_session() as session:
-        added, updated = await sync_entries(session, entries)
+        snapshot, added, updated, removed = await sync_from_local(session)
+        if not snapshot.ok:
+            await matcher.finish("changelog.json 无法解析，未发布任何内容。")
+            return
         latest = await get_latest_entry(session)
-        total = len(
-            (await session.execute(select(ChangelogEntryModel))).scalars().all()
-        )
+        total = await count_entries(session)
+        latest_text = format_entry(latest) if latest is not None else ""
     if latest is None:
         await matcher.finish("没有可发布的更新日志，请检查 changelog.json。")
         return
     await matcher.finish(
-        f"更新日志已发布（新增 {added} 条，更新 {updated} 条，共 {total} 条）。\n"
-        f"当前最新：\n{format_entry(latest)}"
+        f"更新日志已发布（新增 {added} 条，更新 {updated} 条，删除 {removed} 条，共 {total} 条）。\n"
+        f"当前最新：\n{latest_text}"
     )

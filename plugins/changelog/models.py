@@ -37,6 +37,9 @@ class ChangelogSessionState(Model):
     group_id: MappedColumn[str] = mapped_column(String(32), primary_key=True)
     user_id: MappedColumn[str] = mapped_column(String(64), primary_key=True)
     last_key: MappedColumn[str] = mapped_column(String(64), default="", nullable=False)
+    last_digest: MappedColumn[str] = mapped_column(
+        String(64), default="", nullable=False
+    )
     updated_at: MappedColumn[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False
     )
