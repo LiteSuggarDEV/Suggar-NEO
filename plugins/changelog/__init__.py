@@ -14,19 +14,17 @@ from amrita import get_amrita_config
 from amrita.plugins.menu.models import MatcherData
 from amrita.plugins.perm.API.admin import is_lp_admin_for
 from amrita.utils.send import send_forward_msg
-from nonebot import logger, on_command, require
+from nonebot import get_driver, logger, on_command, require
 from nonebot.adapters.onebot.v11 import (
     Bot,
     GroupMessageEvent,
-    Message,
     MessageEvent,
     MessageSegment,
     PrivateMessageEvent,
 )
 from nonebot.matcher import Matcher
-from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
-from nonebot.rule import to_me
+from nonebot.rule import Rule, to_me
 
 require("nonebot_plugin_orm")
 require("nonebot_plugin_localstore")
@@ -82,17 +80,11 @@ def dedup_scope(event: MessageEvent) -> tuple[str, str]:
         MatcherData(
             name="更新日志",
             description="查看最近的更新公告",
-            usage="/changelog 查看最新公告；/changelog publish 发布本地文件里的公告（管理员）",
+            usage="/changelog",
         )
     ),
 ).handle()
-async def _(
-    bot: Bot, event: MessageEvent, matcher: Matcher, args: Message = CommandArg()
-):
-    if args.extract_plain_text().strip().lower() == "publish":
-        await _publish(event, matcher)
-        return
-
+async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
     group_id, user_id = dedup_scope(event)
     async with _SESSION_LOCKS[(group_id, user_id)]:
         entries = load_local_entries()
@@ -125,6 +117,37 @@ async def _(
 
         async with get_session() as session:
             await mark_shown(session, group_id, user_id, entry_key)
+
+
+async def _is_publish(event: MessageEvent) -> bool:
+    """判断消息是不是 /changelog publish（含命令别名，大小写不敏感）。"""
+    text = event.get_plaintext().strip()
+    for prefix in get_driver().config.command_start:
+        for name in ("changelog", "更新日志", "更新公告"):
+            head = f"{prefix}{name}"
+            if text[: len(head)].lower() == head.lower():
+                return text[len(head) :].strip().lower() == "publish"
+    return False
+
+
+@on_command(
+    "changelog",
+    aliases={"更新日志", "更新公告"},
+    rule=to_me() & Rule(_is_publish),
+    block=True,
+    priority=4,
+    state=dict(
+        MatcherData(
+            name="发布更新日志",
+            description="管理员把本地 changelog.json 同步发布进数据库",
+            usage="/changelog publish",
+            related="更新日志",
+            show_if="lp.admin",
+        )
+    ),
+).handle()
+async def _(event: MessageEvent, matcher: Matcher):
+    await _publish(event, matcher)
 
 
 async def _publish(event: MessageEvent, matcher: Matcher) -> None:
