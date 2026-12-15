@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from suggar_utils.store import CONFIG_DIR
 
-from .content import CHANGELOG_TITLE, DEFAULT_ENTRIES, ChangelogEntry
+from .content import CHANGELOG_TITLE, ChangelogEntry
 from .models import ChangelogEntryModel, ChangelogSessionState
 
 CHANGELOG_FILE = CONFIG_DIR / "changelog.json"
@@ -47,14 +47,11 @@ class CursorState:
 
 
 def ensure_local_file() -> None:
-    """首次运行时把默认公告写进 localstore 配置目录下的 changelog.json。"""
+    """首次运行时在 localstore 配置目录下生成空的 changelog.json（公告不跟仓库走）。"""
     if CHANGELOG_FILE.exists():
         return
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "title": CHANGELOG_TITLE,
-        "entries": [entry.to_dict() for entry in DEFAULT_ENTRIES],
-    }
+    payload = {"title": CHANGELOG_TITLE, "entries": []}
     try:
         CHANGELOG_FILE.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
