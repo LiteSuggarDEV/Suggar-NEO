@@ -1,4 +1,4 @@
-"""更新公告与会话已展示游标的 ORM 模型。"""
+"""更新公告的 ORM 模型。"""
 
 from __future__ import annotations
 
@@ -22,24 +22,5 @@ class ChangelogEntryModel(Model):
     title: MappedColumn[str] = mapped_column(String(255), default="", nullable=False)
     items: MappedColumn[str] = mapped_column(Text, default="[]", nullable=False)
     created_at: MappedColumn[datetime] = mapped_column(
-        DateTime, default=datetime.now, nullable=False
-    )
-
-
-class ChangelogSessionState(Model):
-    """某个去重作用域最后展示过的更新公告。
-
-    群聊作用域为 (纯群号, "")，私聊作用域为 ("", 纯 QQ 号)。
-    """
-
-    __tablename__ = "suggar_changelog_state"
-
-    group_id: MappedColumn[str] = mapped_column(String(32), primary_key=True)
-    user_id: MappedColumn[str] = mapped_column(String(64), primary_key=True)
-    last_key: MappedColumn[str] = mapped_column(String(64), default="", nullable=False)
-    last_digest: MappedColumn[str] = mapped_column(
-        String(64), default="", nullable=False
-    )
-    updated_at: MappedColumn[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False
     )
