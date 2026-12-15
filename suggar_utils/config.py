@@ -6,7 +6,7 @@ from typing import Any
 import aiofiles
 import yaml
 from nonebot import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing_extensions import Self
 from watchfiles import awatch
 
@@ -36,8 +36,34 @@ class FishingConfig(BaseModel):
     eco2fishing: bool = False  # 在这一次启动中会把账户所有余额转换为钓鱼积分
 
 
+class PlayConfig(BaseModel):
+    """海龟汤与今日鱼两个玩法的开关与阈值。"""
+
+    enable: bool = True
+    soup_enable: bool = True
+    soup_ttl_minutes: int = 120
+    daily_fish_enable: bool = True
+    daily_fish_pity: int = 5
+
+    @field_validator("soup_ttl_minutes", mode="before")
+    @classmethod
+    def _clamp_ttl(cls, value: object) -> object:
+        #  非正数会让新开的对局立刻过期，这里夹到至少 1 分钟
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return max(int(value), 1)
+        return value
+
+    @field_validator("daily_fish_pity", mode="before")
+    @classmethod
+    def _clamp_pity(cls, value: object) -> object:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return max(int(value), 0)
+        return value
+
+
 class Config(BaseModel):
     fishing: FishingConfig = FishingConfig()
+    play: PlayConfig = PlayConfig()
     reset_balance: bool = (
         False  # 在这一次启动中会按比例重置所有用户的余额（解决通货膨胀）
     )
