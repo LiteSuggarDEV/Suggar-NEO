@@ -246,6 +246,20 @@ wheels = [
 ]
 
 [[package]]
+name = "ambot-inlinectl"
+version = "0.2.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "amctl" },
+    { name = "amrita" },
+    { name = "click" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f8/89/59f4eb3101c763bd5ab86749474331a69b3e4ce36a7dc754e1ba7a6a9c2e/ambot_inlinectl-0.2.2.tar.gz", hash = "sha256:7d155f8add700b67149de3a8cddae787383f36e7ae39fd9147d0902e7bd7fcd9", size = 15088, upload-time = "2026-10-06T13:34:57.622Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c2/0d/7b872bd628e3e0c4b876f6726193e89d862dfe85dbade7550656792f2d6d/ambot_inlinectl-0.2.2-py3-none-any.whl", hash = "sha256:159ecd26bb583697896d8105ba78234bbb37469da5ac954c82cc770964fd7ace", size = 15745, upload-time = "2026-10-06T13:34:56.567Z" },
+]
+
+[[package]]
 name = "amctl"
 version = "0.1.5"
 source = { registry = "https://pypi.org/simple" }
@@ -3502,6 +3516,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "aiomysql" },
+    { name = "ambot-inlinectl" },
     { name = "amrita" },
     { name = "chardet" },
     { name = "dotenv" },
@@ -3526,6 +3541,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "aiomysql", specifier = ">=0.2.0" },
+    { name = "ambot-inlinectl", specifier = ">=0.1.2" },
     { name = "amrita", specifier = ">=1.22.4" },
     { name = "chardet", specifier = ">=5.2.0" },
     { name = "dotenv", specifier = ">=0.9.9" },
