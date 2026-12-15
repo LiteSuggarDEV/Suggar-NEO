@@ -36,6 +36,7 @@ from nonebot_plugin_orm import get_session
 from .ops import (
     claim_shown,
     count_entries,
+    ensure_local_file,
     format_entry,
     get_cursor,
     get_latest_entry,
@@ -55,6 +56,12 @@ __plugin_meta__ = PluginMetadata(
 __all__ = ["dedup_scope", "load_local_entries"]
 
 _SESSION_LOCKS: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+@get_driver().on_startup
+async def prepare_changelog_file() -> None:
+    """启动时就在 localstore 配置目录下准备好 changelog.json，方便提前编辑。"""
+    ensure_local_file()
 
 
 def dedup_scope(event: MessageEvent) -> tuple[str, str]:

@@ -35,6 +35,7 @@ class LocalSnapshot:
     ok: bool
     title: str
     entries: list[ChangelogEntry] = field(default_factory=list)
+    fresh: bool = False
 
 
 @dataclass(slots=True)
@@ -46,18 +47,25 @@ class CursorState:
     exists: bool = False
 
 
-def ensure_local_file() -> None:
-    """首次运行时在 localstore 配置目录下生成空的 changelog.json（公告不跟仓库走）。"""
+def ensure_local_file() -> bool:
+    """首次运行时在 localstore 配置目录下生成空的 changelog.json（公告不跟仓库走）。
+
+    返回 True 表示这次调用新建了文件。用独占创建（"x"）避免并发启动时覆盖
+    另一个进程已经写入的内容。
+    """
     if CHANGELOG_FILE.exists():
-        return
+        return False
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     payload = {"title": CHANGELOG_TITLE, "entries": []}
     try:
-        CHANGELOG_FILE.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        with open(CHANGELOG_FILE, "x", encoding="utf-8") as fp:
+            fp.write(json.dumps(payload, ensure_ascii=False, indent=2))
+    except FileExistsError:
+        return False
     except Exception as exc:
         logger.warning(f"写入更新日志文件失败：{exc!r}")
+        return False
+    return True
 
 
 def _valid_date(text: str) -> bool:
@@ -72,7 +80,7 @@ def _valid_date(text: str) -> bool:
 
 def read_local_snapshot() -> LocalSnapshot:
     """读取并校验 localstore 配置目录下的更新公告。"""
-    ensure_local_file()
+    created = ensure_local_file()
     try:
         raw_text = CHANGELOG_FILE.read_text(encoding="utf-8")
     except Exception as exc:
@@ -127,7 +135,10 @@ def read_local_snapshot() -> LocalSnapshot:
             logger.warning(f"更新日志日期 {date} 重复，以最后一条为准")
         entries_by_date[date] = ChangelogEntry(date=date, title=title_text, items=lines)
     return LocalSnapshot(
-        True, title, [entries_by_date[key] for key in sorted(entries_by_date)]
+        True,
+        title,
+        [entries_by_date[key] for key in sorted(entries_by_date)],
+        fresh=created,
     )
 
 
@@ -217,6 +228,9 @@ async def sync_from_local(
         for _ in range(3):
             snapshot = read_local_snapshot()
             if not snapshot.ok:
+                return snapshot, 0, 0, 0
+            if snapshot.fresh:
+                #  刚新建的空文件不代表“清空公告”，跳过同步以免删掉库里已有的公告
                 return snapshot, 0, 0, 0
             try:
                 counts = await _apply_changes(session, snapshot.entries, prune=True)
