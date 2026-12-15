@@ -32,7 +32,6 @@ jobs:
 
       - name: Set environment
         run: |
-          uv venv .venv
           uv sync
 
       - name: Install dependencies

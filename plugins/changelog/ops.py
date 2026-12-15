@@ -1,0 +1,366 @@
+"""更新公告的存取：本地文件落在 localstore 配置目录，内容同步进数据库。"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import date as _date
+from datetime import datetime
+from typing import Any, cast
+
+from nonebot import logger
+from nonebot_plugin_orm import AsyncSession
+from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy.exc import IntegrityError
+
+from suggar_utils.store import CONFIG_DIR
+
+from .content import CHANGELOG_TITLE, DEFAULT_ENTRIES, ChangelogEntry
+from .models import ChangelogEntryModel, ChangelogSessionState
+
+CHANGELOG_FILE = CONFIG_DIR / "changelog.json"
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+#  同进程内所有读文件 + 落库的动作串行化，避免旧快照覆盖刚发布的新内容
+_SYNC_LOCK = asyncio.Lock()
+
+
+@dataclass(slots=True)
+class LocalSnapshot:
+    """一次本地文件读取的结果；ok=False 表示文件不可解析，此时不应改动数据库。"""
+
+    ok: bool
+    title: str
+    entries: list[ChangelogEntry] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CursorState:
+    """某去重作用域当前已展示到的公告游标。"""
+
+    last_key: str = ""
+    last_digest: str = ""
+    exists: bool = False
+
+
+def ensure_local_file() -> None:
+    """首次运行时把默认公告写进 localstore 配置目录下的 changelog.json。"""
+    if CHANGELOG_FILE.exists():
+        return
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "title": CHANGELOG_TITLE,
+        "entries": [entry.to_dict() for entry in DEFAULT_ENTRIES],
+    }
+    try:
+        CHANGELOG_FILE.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as exc:
+        logger.warning(f"写入更新日志文件失败：{exc!r}")
+
+
+def _valid_date(text: str) -> bool:
+    if not _DATE_RE.match(text):
+        return False
+    try:
+        _date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
+def read_local_snapshot() -> LocalSnapshot:
+    """读取并校验 localstore 配置目录下的更新公告。"""
+    ensure_local_file()
+    try:
+        raw_text = CHANGELOG_FILE.read_text(encoding="utf-8")
+    except Exception as exc:
+        logger.warning(f"读取更新日志文件失败：{exc!r}")
+        return LocalSnapshot(False, CHANGELOG_TITLE)
+    try:
+        raw = json.loads(raw_text)
+    except Exception as exc:
+        logger.warning(f"解析更新日志文件失败：{exc!r}")
+        return LocalSnapshot(False, CHANGELOG_TITLE)
+    if not isinstance(raw, dict):
+        logger.warning("更新日志文件根节点不是对象，已忽略")
+        return LocalSnapshot(False, CHANGELOG_TITLE)
+
+    raw_title = raw.get("title")
+    title = (
+        raw_title.strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else CHANGELOG_TITLE
+    )
+
+    raw_entries = raw.get("entries")
+    if raw_entries is None:
+        raw_entries = []
+    if not isinstance(raw_entries, list):
+        logger.warning("更新日志文件的 entries 不是数组，已忽略")
+        return LocalSnapshot(False, title)
+
+    entries_by_date: dict[str, ChangelogEntry] = {}
+    for index, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            logger.warning(f"更新日志第 {index + 1} 条不是对象，已跳过")
+            continue
+        date = str(item.get("date") or "").strip()
+        if not _valid_date(date):
+            logger.warning(
+                f"更新日志第 {index + 1} 条日期格式无效（需要 YYYY-MM-DD）：{date!r}，已跳过"
+            )
+            continue
+        raw_items = item.get("items")
+        if raw_items is None:
+            raw_items = []
+        if not isinstance(raw_items, list):
+            logger.warning(f"更新日志「{date}」的 items 不是数组，已忽略其条目")
+            raw_items = []
+        lines = [str(line).strip() for line in raw_items if str(line).strip()]
+        title_text = str(item.get("title") or "").strip()
+        if not title_text and not lines:
+            logger.warning(f"更新日志「{date}」既没有标题也没有条目，已跳过")
+            continue
+        if date in entries_by_date:
+            logger.warning(f"更新日志日期 {date} 重复，以最后一条为准")
+        entries_by_date[date] = ChangelogEntry(date=date, title=title_text, items=lines)
+    return LocalSnapshot(
+        True, title, [entries_by_date[key] for key in sorted(entries_by_date)]
+    )
+
+
+def load_local_title() -> str:
+    """读取 localstore 配置目录下更新日志的标题；缺失或异常时用默认标题。"""
+    return read_local_snapshot().title
+
+
+def load_local_entries() -> list[ChangelogEntry]:
+    """读取 localstore 配置目录下的更新公告列表。"""
+    return read_local_snapshot().entries
+
+
+def _snapshot_digest(entries: list[ChangelogEntry]) -> str:
+    payload = json.dumps(
+        [[entry.date, entry.title, entry.items] for entry in entries],
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+async def _apply_changes(
+    session: AsyncSession, entries: list[ChangelogEntry], *, prune: bool
+) -> tuple[int, int, int]:
+    rows = {
+        row.entry_key: row
+        for row in (await session.execute(select(ChangelogEntryModel))).scalars()
+    }
+    added = 0
+    updated = 0
+    removed = 0
+    present = {entry.date for entry in entries}
+    for entry in entries:
+        payload = json.dumps(entry.items, ensure_ascii=False)
+        row = rows.get(entry.date)
+        if row is None:
+            session.add(
+                ChangelogEntryModel(
+                    entry_key=entry.date,
+                    date=entry.date,
+                    title=entry.title,
+                    items=payload,
+                )
+            )
+            added += 1
+        elif row.title != entry.title or row.items != payload:
+            row.title = entry.title
+            row.items = payload
+            updated += 1
+    if prune:
+        for key, row in rows.items():
+            if key not in present:
+                await session.delete(row)
+                removed += 1
+    return added, updated, removed
+
+
+async def sync_entries(
+    session: AsyncSession, entries: list[ChangelogEntry], *, prune: bool = True
+) -> tuple[int, int, int]:
+    """把本地条目按日期同步进数据库（新增或更新），返回 (新增数, 更新数, 删除数)。
+
+    prune=True 时会删除本地文件里已经不存在的公告。多进程并发插入同一日期撞唯一约束时，
+    回滚并按最新库状态重试一次。
+    """
+    if not entries and not prune:
+        return 0, 0, 0
+    try:
+        counts = await _apply_changes(session, entries, prune=prune)
+    except IntegrityError:
+        await session.rollback()
+        counts = await _apply_changes(session, entries, prune=prune)
+    if any(counts):
+        await session.commit()
+    return counts
+
+
+async def sync_from_local(
+    session: AsyncSession,
+) -> tuple[LocalSnapshot, int, int, int]:
+    """读本地文件并同步进库；文件不可解析时不动数据库。
+
+    进程内用 _SYNC_LOCK 串行；提交前会再核对一次文件内容，多进程场景下如果
+    文件在加载后被改过（或被别的进程发布过），丢弃这份快照并重读，避免旧内容覆盖新公告。
+    """
+    async with _SYNC_LOCK:
+        for _ in range(3):
+            snapshot = read_local_snapshot()
+            if not snapshot.ok:
+                return snapshot, 0, 0, 0
+            try:
+                counts = await _apply_changes(session, snapshot.entries, prune=True)
+            except IntegrityError:
+                await session.rollback()
+                continue
+            check = read_local_snapshot()
+            if not check.ok or _snapshot_digest(check.entries) != _snapshot_digest(
+                snapshot.entries
+            ):
+                #  文件在同步期间变动：回滚这次写入，用新内容重来
+                await session.rollback()
+                continue
+            if any(counts):
+                await session.commit()
+            return snapshot, *counts
+        logger.warning("更新日志文件在同步期间持续变动，本次跳过同步")
+        return LocalSnapshot(False, CHANGELOG_TITLE), 0, 0, 0
+
+
+async def get_latest_entry(session: AsyncSession) -> ChangelogEntryModel | None:
+    """取数据库里日期最新的一条公告。"""
+    stmt = (
+        select(ChangelogEntryModel)
+        .order_by(ChangelogEntryModel.entry_key.desc())
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalars().first()
+
+
+async def count_entries(session: AsyncSession) -> int:
+    rows = (await session.execute(select(ChangelogEntryModel))).scalars().all()
+    return len(rows)
+
+
+def row_digest(row: ChangelogEntryModel) -> str:
+    """公告内容指纹：标题或条目被改动后指纹会变化，用于让已展示游标失效。"""
+    payload = json.dumps(
+        [row.entry_key, row.title, entry_items(row)], ensure_ascii=False
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+async def get_cursor(session: AsyncSession, group_id: str, user_id: str) -> CursorState:
+    """取某去重作用域当前的已展示游标。"""
+    row = await session.get(ChangelogSessionState, (group_id, user_id))
+    if row is None:
+        return CursorState()
+    return CursorState(last_key=row.last_key, last_digest=row.last_digest, exists=True)
+
+
+async def claim_shown(
+    session: AsyncSession,
+    group_id: str,
+    user_id: str,
+    entry_key: str,
+    digest: str,
+    previous: CursorState,
+) -> bool:
+    """原子认领展示权：只有游标仍等于 previous 时才推进，先占位再发送避免并发重复。"""
+    now = datetime.now()
+    if not previous.exists:
+        session.add(
+            ChangelogSessionState(
+                group_id=group_id,
+                user_id=user_id,
+                last_key=entry_key,
+                last_digest=digest,
+                updated_at=now,
+            )
+        )
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            return False
+        return True
+    stmt = (
+        update(ChangelogSessionState)
+        .where(
+            ChangelogSessionState.group_id == group_id,
+            ChangelogSessionState.user_id == user_id,
+            ChangelogSessionState.last_key == previous.last_key,
+            ChangelogSessionState.last_digest == previous.last_digest,
+        )
+        .values(last_key=entry_key, last_digest=digest, updated_at=now)
+    )
+    result = cast(CursorResult[Any], await session.execute(stmt))
+    await session.commit()
+    return result.rowcount == 1
+
+
+async def revert_shown(
+    session: AsyncSession,
+    group_id: str,
+    user_id: str,
+    entry_key: str,
+    digest: str,
+    previous: CursorState,
+) -> None:
+    """发送失败时把刚认领的游标退回，下一次触发可重试。"""
+    if not previous.exists:
+        await session.execute(
+            delete(ChangelogSessionState).where(
+                ChangelogSessionState.group_id == group_id,
+                ChangelogSessionState.user_id == user_id,
+                ChangelogSessionState.last_key == entry_key,
+                ChangelogSessionState.last_digest == digest,
+            )
+        )
+        await session.commit()
+        return
+    await session.execute(
+        update(ChangelogSessionState)
+        .where(
+            ChangelogSessionState.group_id == group_id,
+            ChangelogSessionState.user_id == user_id,
+            ChangelogSessionState.last_key == entry_key,
+            ChangelogSessionState.last_digest == digest,
+        )
+        .values(
+            last_key=previous.last_key,
+            last_digest=previous.last_digest,
+            updated_at=datetime.now(),
+        )
+    )
+    await session.commit()
+
+
+def entry_items(row: ChangelogEntryModel) -> list[str]:
+    try:
+        raw = json.loads(row.items or "[]")
+    except (TypeError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if str(item).strip()]
+
+
+def format_entry(row: ChangelogEntryModel) -> str:
+    """把一条更新公告拼成给模型/合并转发用的文本。"""
+    lines = [f"【{row.date}】{row.title}".strip()]
+    lines.extend(f"· {item}" for item in entry_items(row))
+    return "\n".join(lines)
