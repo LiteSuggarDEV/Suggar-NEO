@@ -9,10 +9,11 @@ import re
 from dataclasses import dataclass, field
 from datetime import date as _date
 from datetime import datetime
+from typing import Any, cast
 
 from nonebot import logger
 from nonebot_plugin_orm import AsyncSession
-from sqlalchemy import delete, select, update
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from suggar_utils.store import CONFIG_DIR
@@ -306,7 +307,7 @@ async def claim_shown(
         )
         .values(last_key=entry_key, last_digest=digest, updated_at=now)
     )
-    result = await session.execute(stmt)
+    result = cast(CursorResult[Any], await session.execute(stmt))
     await session.commit()
     return result.rowcount == 1
 
