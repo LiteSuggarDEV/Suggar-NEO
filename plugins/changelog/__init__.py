@@ -46,18 +46,18 @@ __plugin_meta__ = PluginMetadata(
     usage="/changelog（或 /更新日志）",
 )
 
-__all__ = ["load_local_entries", "session_key"]
+__all__ = ["dedup_scope", "load_local_entries"]
 
-_SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_SESSION_LOCKS: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
-def session_key(event: MessageEvent) -> str:
-    """群聊按「群 + 人」区分，私聊按「人」区分，两边命名空间分开。"""
+def dedup_scope(event: MessageEvent) -> tuple[str, str]:
+    """公告去重作用域：群聊取 (纯群号, 纯 QQ 号)，私聊取 ("", 纯 QQ 号)。"""
     if isinstance(event, GroupMessageEvent):
-        return f"group_{event.group_id}_{event.user_id}"
+        return str(event.group_id), str(event.user_id)
     if isinstance(event, PrivateMessageEvent):
-        return f"private_{event.user_id}"
-    return event.get_session_id()
+        return "", str(event.user_id)
+    return "", str(event.get_user_id())
 
 
 @on_command(
@@ -75,8 +75,8 @@ def session_key(event: MessageEvent) -> str:
     ),
 ).handle()
 async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
-    session_id = session_key(event)
-    async with _SESSION_LOCKS[session_id]:
+    group_id, user_id = dedup_scope(event)
+    async with _SESSION_LOCKS[(group_id, user_id)]:
         entries = load_local_entries()
         async with get_session() as session:
             await sync_entries(session, entries)
@@ -84,7 +84,7 @@ async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
             if latest is None:
                 await matcher.finish()
                 return
-            if await get_last_shown(session, session_id) == latest.entry_key:
+            if await get_last_shown(session, group_id, user_id) == latest.entry_key:
                 await matcher.finish()
                 return
             entry_key = latest.entry_key
@@ -107,4 +107,4 @@ async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
                 return
 
         async with get_session() as session:
-            await mark_shown(session, session_id, entry_key)
+            await mark_shown(session, group_id, user_id, entry_key)

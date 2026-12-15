@@ -102,19 +102,22 @@ async def get_latest_entry(session: AsyncSession) -> ChangelogEntryModel | None:
     return (await session.execute(stmt)).scalars().first()
 
 
-async def get_last_shown(session: AsyncSession, session_id: str) -> str:
-    """某会话最后展示过的公告日期；没有记录时为空串。"""
-    row = await session.get(ChangelogSessionState, session_id)
+async def get_last_shown(session: AsyncSession, group_id: str, user_id: str) -> str:
+    """某去重作用域最后展示过的公告日期；没有记录时为空串。"""
+    row = await session.get(ChangelogSessionState, (group_id, user_id))
     return row.last_key if row is not None else ""
 
 
-async def mark_shown(session: AsyncSession, session_id: str, entry_key: str) -> None:
-    """记录某会话已经展示到哪条公告。"""
-    row = await session.get(ChangelogSessionState, session_id)
+async def mark_shown(
+    session: AsyncSession, group_id: str, user_id: str, entry_key: str
+) -> None:
+    """记录某去重作用域已经展示到哪条公告。"""
+    row = await session.get(ChangelogSessionState, (group_id, user_id))
     if row is None:
         session.add(
             ChangelogSessionState(
-                session_id=session_id,
+                group_id=group_id,
+                user_id=user_id,
                 last_key=entry_key,
                 updated_at=datetime.now(),
             )

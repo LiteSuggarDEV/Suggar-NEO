@@ -27,11 +27,12 @@ class ChangelogEntryModel(Model):
 
 
 class ChangelogSessionState(Model):
-    """某个会话最后展示过的更新公告。"""
+    """某个去重作用域最后展示过的更新公告；群聊存纯群号，私聊 group_id 为空串。"""
 
     __tablename__ = "suggar_changelog_state"
 
-    session_id: MappedColumn[str] = mapped_column(String(255), primary_key=True)
+    group_id: MappedColumn[str] = mapped_column(String(32), primary_key=True)
+    user_id: MappedColumn[str] = mapped_column(String(64), primary_key=True)
     last_key: MappedColumn[str] = mapped_column(String(64), default="", nullable=False)
     updated_at: MappedColumn[datetime] = mapped_column(
         DateTime, default=datetime.now, nullable=False
