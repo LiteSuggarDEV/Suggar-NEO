@@ -13,7 +13,13 @@ from amrita import get_amrita_config
 from amrita.plugins.menu.models import MatcherData
 from amrita.utils.send import send_forward_msg
 from nonebot import logger, on_command, require
-from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
+from nonebot.adapters.onebot.v11 import (
+    Bot,
+    GroupMessageEvent,
+    MessageEvent,
+    MessageSegment,
+    PrivateMessageEvent,
+)
 from nonebot.matcher import Matcher
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import to_me
@@ -40,9 +46,18 @@ __plugin_meta__ = PluginMetadata(
     usage="/changelog（或 /更新日志）",
 )
 
-__all__ = ["load_local_entries"]
+__all__ = ["load_local_entries", "session_key"]
 
 _SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def session_key(event: MessageEvent) -> str:
+    """群聊按「群 + 人」区分，私聊按「人」区分，两边命名空间分开。"""
+    if isinstance(event, GroupMessageEvent):
+        return f"group_{event.group_id}_{event.user_id}"
+    if isinstance(event, PrivateMessageEvent):
+        return f"private_{event.user_id}"
+    return event.get_session_id()
 
 
 @on_command(
@@ -60,7 +75,7 @@ _SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
     ),
 ).handle()
 async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
-    session_id = event.get_session_id()
+    session_id = session_key(event)
     async with _SESSION_LOCKS[session_id]:
         entries = load_local_entries()
         async with get_session() as session:
