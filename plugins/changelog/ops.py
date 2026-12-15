@@ -62,6 +62,24 @@ def is_valid_date(text: str) -> bool:
     return _valid_date(text)
 
 
+def set_local_entry(entry: ChangelogEntry) -> None:
+    """把一条公告写入本地 changelog.json（同日期覆盖），其余条目保持不变。"""
+    snapshot = read_local_snapshot()
+    if not snapshot.ok:
+        raise ValueError("changelog.json 无法解析")
+    entries = [item for item in snapshot.entries if item.date != entry.date]
+    entries.append(entry)
+    entries.sort(key=lambda item: item.date)
+    payload = {
+        "title": snapshot.title,
+        "entries": [item.to_dict() for item in entries],
+    }
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CHANGELOG_FILE.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
 def _valid_date(text: str) -> bool:
     if not _DATE_RE.match(text):
         return False
