@@ -196,8 +196,8 @@ async def _is_publish(event: MessageEvent) -> bool:
     state=dict(
         MatcherData(
             name="发布更新日志",
-            description="管理员把本地 changelog.json 同步发布进数据库",
-            usage="/changelog publish",
+            description="管理员发布更新日志：可带正文（首行为标题，其余行作条目）或同步本地 changelog.json",
+            usage="/changelog publish [正文]",
             related="更新日志",
             show_if="lp.admin",
         )
@@ -218,13 +218,20 @@ async def _publish(event: MessageEvent, matcher: Matcher) -> None:
         lines = [line.strip() for line in content.splitlines() if line.strip()]
         title = lines[0][:255]
         items = lines[1:]
+        source_id = getattr(event, "message_id", None)
+        source_time = getattr(event, "time", None)
         try:
-            set_local_entry(
-                ChangelogEntry(date=date.today().isoformat(), title=title, items=items)
+            updated = set_local_entry(
+                ChangelogEntry(date=date.today().isoformat(), title=title, items=items),
+                source_id=source_id if isinstance(source_id, int) else None,
+                source_time=source_time if isinstance(source_time, int) else None,
             )
         except Exception as exc:
             logger.warning(f"写入更新日志文件失败：{exc!r}")
             await matcher.finish("changelog.json 无法解析，未发布任何内容。")
+            return
+        if not updated:
+            await matcher.finish("检测到较旧的发布请求，已忽略。")
             return
     async with get_session() as session:
         snapshot, added, updated, removed = await sync_from_local(session)
