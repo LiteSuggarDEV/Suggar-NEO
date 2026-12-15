@@ -27,7 +27,10 @@ class ChangelogEntryModel(Model):
 
 
 class ChangelogSessionState(Model):
-    """某个去重作用域最后展示过的更新公告；群聊存纯群号，私聊 group_id 为空串。"""
+    """某个去重作用域最后展示过的更新公告。
+
+    群聊作用域为 (纯群号, "")，私聊作用域为 ("", 纯 QQ 号)。
+    """
 
     __tablename__ = "suggar_changelog_state"
 

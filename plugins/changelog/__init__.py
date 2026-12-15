@@ -1,7 +1,8 @@
 """更新日志指令：被 @ / 回复 / 私聊时把最新一条更新公告以合并转发发出。
 
 公告内容以 localstore 配置目录下的 changelog.json 为编辑入口，同步后存进数据库；
-每个会话在数据库里记录最后展示过的公告，已展示过或公告为空时静默不回复。
+数据库里按去重作用域（群聊按群号、私聊按 QQ 号）记录最后展示过的公告，
+已展示过或公告为空时静默不回复。
 """
 
 from __future__ import annotations
@@ -52,9 +53,13 @@ _SESSION_LOCKS: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio
 
 
 def dedup_scope(event: MessageEvent) -> tuple[str, str]:
-    """公告去重作用域：群聊取 (纯群号, 纯 QQ 号)，私聊取 ("", 纯 QQ 号)。"""
+    """公告去重作用域：群聊只按群（纯群号），私聊只按人（纯 QQ 号）。
+
+    两条作用域落在同一行表的不同主键形态上：
+    群聊 (群号, "")，私聊 ("", QQ 号)，互不冲突。
+    """
     if isinstance(event, GroupMessageEvent):
-        return str(event.group_id), str(event.user_id)
+        return str(event.group_id), ""
     if isinstance(event, PrivateMessageEvent):
         return "", str(event.user_id)
     return "", str(event.get_user_id())
