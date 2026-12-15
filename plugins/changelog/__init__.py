@@ -12,8 +12,9 @@ from collections import defaultdict
 
 from amrita import get_amrita_config
 from amrita.plugins.menu.models import MatcherData
+from amrita.plugins.perm.API.admin import is_lp_admin_for
 from amrita.utils.send import send_forward_msg
-from nonebot import get_driver, logger, on_command, require
+from nonebot import logger, on_command, require
 from nonebot.adapters.onebot.v11 import (
     Bot,
     GroupMessageEvent,
@@ -29,6 +30,7 @@ from nonebot.rule import to_me
 
 require("nonebot_plugin_orm")
 require("nonebot_plugin_localstore")
+require("amrita.plugins.perm")
 require("menu")
 
 from nonebot_plugin_orm import get_session
@@ -127,7 +129,7 @@ async def _(
 
 async def _publish(event: MessageEvent, matcher: Matcher) -> None:
     """管理员把 localstore 配置目录下的 changelog.json 同步发布进数据库。"""
-    if str(event.get_user_id()) not in get_driver().config.superusers:
+    if not await is_lp_admin_for(event):
         await matcher.finish("仅管理员可以发布更新日志。")
         return
     entries = load_local_entries()
