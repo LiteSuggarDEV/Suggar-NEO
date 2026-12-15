@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
+import os
 import re
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date as _date
 
@@ -60,6 +65,110 @@ def ensure_local_file() -> bool:
 def is_valid_date(text: str) -> bool:
     """检查是否是合法的 YYYY-MM-DD 日期字符串。"""
     return _valid_date(text)
+
+
+@contextmanager
+def _local_file_lock() -> Iterator[None]:
+    """跨进程串行化 changelog.json 的读-改-写。"""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_DIR / ".changelog.lock", "a+", encoding="utf-8") as fp:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def _write_local_file(payload: dict) -> None:
+    """原子替换 changelog.json：先写临时文件再 os.replace，避免半截内容。"""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".changelog.", suffix=".tmp", dir=str(CONFIG_DIR)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        try:
+            st = CHANGELOG_FILE.stat()
+            os.chown(tmp_name, st.st_uid, st.st_gid)
+            os.chmod(tmp_name, st.st_mode & 0o777)
+        except OSError:
+            pass
+        os.replace(tmp_name, CHANGELOG_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def set_local_entry(
+    entry: ChangelogEntry,
+    *,
+    source_id: int | None = None,
+    source_time: int | None = None,
+) -> bool:
+    """把一条公告写入本地 changelog.json（同日期覆盖），其余条目保持不变。
+
+    保留 Read 时跳过的格式错误条目与其他顶层字段；source_time 早于已记录的同日期
+    公告版本、或同一消息被重复投递时不覆盖并返回 False。整个过程在文件锁内完成，
+    写入采用原子替换。
+    """
+    with _local_file_lock():
+        snapshot = read_local_snapshot()
+        if not snapshot.ok:
+            raise ValueError("changelog.json 无法解析")
+        raw = json.loads(CHANGELOG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("changelog.json 根节点不是对象")
+        raw_entries = raw.get("entries")
+        if raw_entries is None:
+            raw_entries = []
+        if not isinstance(raw_entries, list):
+            raise ValueError("changelog.json 的 entries 不是数组")
+        payload_entry = entry.to_dict()
+        if source_id is not None:
+            payload_entry["_source_message_id"] = source_id
+        if source_time is not None:
+            payload_entry["_source_time"] = source_time
+        new_entries: list[object] = []
+        replaced = False
+        for item in raw_entries:
+            item_date = (
+                str(item.get("date") or "").strip() if isinstance(item, dict) else None
+            )
+            if item_date == entry.date:
+                existing_id = (
+                    item.get("_source_message_id") if isinstance(item, dict) else None
+                )
+                existing_time = (
+                    item.get("_source_time") if isinstance(item, dict) else None
+                )
+                if (
+                    source_time is not None
+                    and isinstance(existing_time, int)
+                    and existing_time > source_time
+                ):
+                    return False
+                if (
+                    source_id is not None
+                    and source_id == existing_id
+                    and source_time == existing_time
+                ):
+                    return False
+                if not replaced:
+                    new_entries.append(payload_entry)
+                    replaced = True
+            else:
+                new_entries.append(item)
+        if not replaced:
+            new_entries.append(payload_entry)
+        raw["entries"] = new_entries
+        _write_local_file(raw)
+        return True
 
 
 def _valid_date(text: str) -> bool:
@@ -239,7 +348,11 @@ async def sync_from_local(
                 await session.rollback()
                 continue
             if any(counts):
-                await session.commit()
+                try:
+                    await session.commit()
+                except IntegrityError:
+                    await session.rollback()
+                    continue
             return snapshot, *counts
         logger.warning("更新日志文件在同步期间持续变动，本次跳过同步")
         return LocalSnapshot(False, CHANGELOG_TITLE), 0, 0, 0
