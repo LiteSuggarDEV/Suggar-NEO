@@ -40,7 +40,9 @@ from .ops import (
     format_entry,
     get_cursor,
     get_latest_entry,
+    is_valid_date,
     load_local_entries,
+    query_entries,
     revert_shown,
     row_digest,
     sync_from_local,
@@ -50,12 +52,72 @@ __plugin_meta__ = PluginMetadata(
     type="application",
     name="更新日志",
     description="查看与发布最近的更新公告",
-    usage="/changelog（或 /更新日志）",
+    usage="/changelog [条数] [起始日期~结束日期]（或 /更新日志）",
 )
 
 __all__ = ["dedup_scope", "load_local_entries"]
 
 _SESSION_LOCKS: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
+
+MAX_QUERY_ENTRIES = 20
+_QUERY_USAGE = (
+    "用法：/changelog [条数] [起始日期~结束日期]\n"
+    "例如 /changelog 3、/changelog 2026-12-01~2026-12-15、/changelog 5 2026-12-01"
+)
+
+
+def _command_rest(event: MessageEvent) -> str:
+    """取 /changelog 命令之后的部分（含别名，大小写不敏感）。"""
+    text = event.get_plaintext().strip()
+    for prefix in get_driver().config.command_start:
+        for name in ("changelog", "更新日志", "更新公告"):
+            head = f"{prefix}{name}"
+            if text[: len(head)].lower() == head.lower():
+                return text[len(head) :].strip()
+    return ""
+
+
+def _parse_query(raw: str) -> tuple[int | None, str | None, str | None, bool] | None:
+    """解析查询参数，返回 (条数, 起始日期, 结束日期, 是否显式带参数)；非法时返回 None。
+
+    支持：条数、`起始~结束`（也认 `..`）、单个日期（从该日起至今）、两个空格分隔的日期；
+    条数与日期条件可以同时出现。
+    """
+    raw = raw.strip()
+    if not raw:
+        return None, None, None, False
+    limit: int | None = None
+    start: str | None = None
+    end: str | None = None
+    dates: list[str] = []
+    for token in raw.split():
+        if "~" in token or ".." in token:
+            sep = "~" if "~" in token else ".."
+            parts = token.split(sep)
+            if (
+                len(parts) != 2
+                or not all(is_valid_date(part) for part in parts)
+                or start is not None
+                or end is not None
+            ):
+                return None
+            start, end = sorted(parts)
+        elif token.isdigit():
+            if limit is not None:
+                return None
+            limit = max(1, min(int(token), MAX_QUERY_ENTRIES))
+        elif is_valid_date(token):
+            dates.append(token)
+        else:
+            return None
+    if dates:
+        if start is not None or end is not None or len(dates) > 2:
+            return None
+        if len(dates) == 1:
+            start = dates[0]
+        else:
+            start, end = sorted(dates)
+    return limit, start, end, True
 
 
 @get_driver().on_startup
@@ -86,12 +148,47 @@ def dedup_scope(event: MessageEvent) -> tuple[str, str]:
     state=dict(
         MatcherData(
             name="更新日志",
-            description="查看最近的更新公告",
-            usage="/changelog",
+            description="查看最近的更新公告，可指定条数与日期范围",
+            usage="/changelog [条数] [起始日期~结束日期]",
         )
     ),
 ).handle()
 async def _(bot: Bot, event: MessageEvent, matcher: Matcher):
+    parsed = _parse_query(_command_rest(event))
+    if parsed is None:
+        await matcher.finish(_QUERY_USAGE)
+        return
+    limit, start_date, end_date, explicit = parsed
+    if explicit:
+        async with get_session() as session:
+            snapshot, _, _, _ = await sync_from_local(session)
+            if not snapshot.ok:
+                await matcher.finish("changelog.json 无法解析，暂时看不到更新日志。")
+                return
+            rows = await query_entries(
+                session,
+                limit=limit if limit is not None else MAX_QUERY_ENTRIES,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            title = snapshot.title
+            texts = [format_entry(row) for row in rows]
+        if not texts:
+            await matcher.finish("该条件下没有更新日志。")
+            return
+        try:
+            await send_forward_msg(
+                bot,
+                event,
+                get_amrita_config().bot_name,
+                str(event.self_id),
+                [MessageSegment.text(title)]
+                + [MessageSegment.text(text) for text in texts],
+            )
+        except Exception as exc:
+            logger.warning(f"更新日志合并转发失败：{exc!r}")
+        return
+
     group_id, user_id = dedup_scope(event)
     async with _SESSION_LOCKS[(group_id, user_id)]:
         async with get_session() as session:

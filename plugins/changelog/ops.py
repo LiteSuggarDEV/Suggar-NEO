@@ -68,6 +68,11 @@ def ensure_local_file() -> bool:
     return True
 
 
+def is_valid_date(text: str) -> bool:
+    """检查是否是合法的 YYYY-MM-DD 日期字符串。"""
+    return _valid_date(text)
+
+
 def _valid_date(text: str) -> bool:
     if not _DATE_RE.match(text):
         return False
@@ -259,6 +264,25 @@ async def get_latest_entry(session: AsyncSession) -> ChangelogEntryModel | None:
         .limit(1)
     )
     return (await session.execute(stmt)).scalars().first()
+
+
+async def query_entries(
+    session: AsyncSession,
+    *,
+    limit: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[ChangelogEntryModel]:
+    """按日期范围与条数取公告，按日期从新到旧排列。"""
+    stmt = select(ChangelogEntryModel)
+    if start_date is not None:
+        stmt = stmt.where(ChangelogEntryModel.entry_key >= start_date)
+    if end_date is not None:
+        stmt = stmt.where(ChangelogEntryModel.entry_key <= end_date)
+    stmt = stmt.order_by(ChangelogEntryModel.entry_key.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list((await session.execute(stmt)).scalars().all())
 
 
 async def count_entries(session: AsyncSession) -> int:
