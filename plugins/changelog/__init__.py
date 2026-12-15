@@ -156,7 +156,7 @@ async def _is_publish(event: MessageEvent) -> bool:
 @on_command(
     "changelog",
     aliases={"更新日志", "更新公告"},
-    rule=to_me() & Rule(_is_publish),
+    rule=Rule(_is_publish),
     block=True,
     priority=4,
     state=dict(
