@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from datetime import date
+
 from amrita import get_amrita_config
 from amrita.plugins.menu.models import MatcherData
 from amrita.plugins.perm.API.admin import is_lp_admin_for
@@ -96,7 +98,7 @@ def _parse_query(raw: str) -> tuple[int | None, str | None, str | None, bool] | 
             ):
                 return None
             start, end = sorted(parts)
-        elif token.isdigit():
+        elif token.isascii() and token.isdigit():
             if limit is not None:
                 return None
             limit = max(1, min(int(token), MAX_QUERY_ENTRIES))
@@ -109,6 +111,8 @@ def _parse_query(raw: str) -> tuple[int | None, str | None, str | None, bool] | 
             return None
         if len(dates) == 1:
             start = dates[0]
+            #  单个日期表示从该日起至今，不把未来日期的公告算进来
+            end = date.today().isoformat()
         else:
             start, end = sorted(dates)
     return limit, start, end, True
