@@ -161,6 +161,18 @@ async def ensure_daily_fish(
         card, is_new, pity_after = pick_fish(
             counts, last_pity, pity_limit=pity_limit, rng=rng
         )
+        #  commit 会让已加载的行过期，提交后再读 history 属性会触发同步懒加载
+        #  （异步会话下直接抛 MissingGreenlet），先把结果要用的统计量算好
+        ex_level = sum(
+            1
+            for item in history
+            if item.fish_id == card.id and item.draw_date < date
+        )
+        collected_ids = {
+            item.fish_id for item in history if item.fish_id in FISH_BY_ID
+        }
+        if card.id in FISH_BY_ID:
+            collected_ids.add(card.id)
         row = DailyFishDraw(
             user_key=user_key,
             draw_date=date,
@@ -180,7 +192,15 @@ async def ensure_daily_fish(
                     return _result_from(item, history, created=False)
             raise
         await session.refresh(row)
-        return _result_from(row, [*history, row], created=True)
+        return DailyFishResult(
+            draw=row,
+            card=card,
+            created=True,
+            is_new=is_new,
+            ex_level=ex_level,
+            collected=len(collected_ids),
+            total=len(FISH_CARDS),
+        )
 
 
 def _status_tag(result: DailyFishResult) -> str:
