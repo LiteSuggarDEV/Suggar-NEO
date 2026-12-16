@@ -76,18 +76,20 @@ async def perform_fishing(
     async with session:
         # 获取所有品质并按概率过滤
         qualities = (await session.scalars(select(QualityMetaData))).all()
-        valid_qualities = [q for q in qualities if probability <= q.probability].sort(
-            key=lambda q: q.probability, reverse=True
+        if not qualities:
+            raise ValueError("品质数据尚未初始化")
+        #  阈值夹到 [MIN_PROBABILITY, 最大品质概率]：随机值超过上限时候选会为空
+        #  （lv0 约 39.5%）。另外 sorted(...) 才返回列表，list.sort 返回的是 None
+        max_probability = max(q.probability for q in qualities)
+        threshold = min(max(probability, MIN_PROBABILITY), max_probability)
+        valid_qualities = sorted(
+            (q for q in qualities if threshold <= q.probability),
+            key=lambda q: q.probability,
+            reverse=True,
         )
 
         # 选择品质
-        quality = (
-            random.choice(valid_qualities)
-            if valid_qualities
-            else random.choice(
-                [q for q in qualities if q.probability > MIN_PROBABILITY]
-            )
-        )
+        quality = random.choice(valid_qualities)
 
         # 选择鱼种
         fish_to_choose = (
