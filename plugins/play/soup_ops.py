@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 from nonebot_plugin_orm import AsyncSession
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .content import SoupCard
 from .models import (
@@ -46,6 +46,8 @@ _OUTCOME_TO_STATUS = {
     "reveal": STATUS_REVEALED,
     "cancel": STATUS_CANCELLED,
 }
+
+_START_ATTEMPTS = 3
 
 _SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -181,38 +183,57 @@ async def start_soup(
     """开始一局；已有进行中的一局时不覆盖，返回 ``(已有对局, False)``。"""
     moment = now or datetime.now()
     async with _lock_for(session_id):
-        active = await _find_active(
-            session, session_id, ttl_minutes=ttl_minutes, now=moment
-        )
-        if active is not None:
-            return active, False
-        row = SoupSession(
-            session_id=session_id,
-            card_key=card_key,
-            source=source,
-            surface=card.surface,
-            truth=card.truth,
-            hints=json.dumps(list(card.hints), ensure_ascii=False),
-            status=STATUS_ACTIVE,
-            active_key=session_id,
-            started_by=starter_key,
-            started_by_name=starter_name,
-            started_at=moment,
-        )
-        session.add(row)
-        try:
-            await session.commit()
-        except IntegrityError:
-            #  别的进程抢先开了一局（active_key 唯一约束冲突）：回滚后返回已有的那条
-            await session.rollback()
+        for attempt in range(_START_ATTEMPTS):
             active = await _find_active(
                 session, session_id, ttl_minutes=ttl_minutes, now=moment
             )
             if active is not None:
                 return active, False
-            raise
-        await session.refresh(row)
-        return row, True
+            row = SoupSession(
+                session_id=session_id,
+                card_key=card_key,
+                source=source,
+                surface=card.surface,
+                truth=card.truth,
+                hints=json.dumps(list(card.hints), ensure_ascii=False),
+                status=STATUS_ACTIVE,
+                active_key=session_id,
+                started_by=starter_key,
+                started_by_name=starter_name,
+                started_at=moment,
+            )
+            session.add(row)
+            try:
+                await session.commit()
+            except IntegrityError:
+                #  别的进程抢先开了一局：返回已有的那条；若没有 active 却仍冲突，
+                #  说明 active_key 被已结束的旧行占着（旧版 worker 不会清 key），清掉再重试
+                await session.rollback()
+                active = await _find_active(
+                    session, session_id, ttl_minutes=ttl_minutes, now=moment
+                )
+                if active is not None:
+                    return active, False
+                await session.execute(
+                    update(SoupSession)
+                    .where(
+                        SoupSession.active_key == session_id,
+                        SoupSession.status != STATUS_ACTIVE,
+                    )
+                    .values(active_key=None)
+                )
+                await session.commit()
+                continue
+            except OperationalError:
+                #  SQLite 并发写（SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT）：回滚后稍等重试
+                await session.rollback()
+                if attempt == _START_ATTEMPTS - 1:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
+                continue
+            await session.refresh(row)
+            return row, True
+        raise RuntimeError("海龟汤开局多次冲突，请稍后再试")
 
 
 async def finish_soup(

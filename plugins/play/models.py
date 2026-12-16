@@ -7,6 +7,7 @@ from datetime import datetime
 from nonebot_plugin_orm import Model
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Index,
     Integer,
@@ -56,6 +57,12 @@ class SoupSession(Model):
         Index("idx_suggar_play_soup_session_uni_status", "session_id", "status"),
         UniqueConstraint(
             "active_key", name="uq_suggar_play_soup_session_active_key"
+        ),
+        CheckConstraint(
+            "(status = 'active' AND active_key IS NOT NULL "
+            "AND active_key = session_id) "
+            "OR (status != 'active' AND active_key IS NULL)",
+            name="ck_suggar_play_soup_session_active_key",
         ),
     )
 
