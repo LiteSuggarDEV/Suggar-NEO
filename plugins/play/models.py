@@ -43,6 +43,10 @@ class SoupSession(Model):
     hints: Mapped[str] = mapped_column(Text, default="[]")
     #  active / solved / revealed / cancelled / expired
     status: Mapped[str] = mapped_column(String(16), default=STATUS_ACTIVE)
+    #  active 时等于 session_id，其余状态为 NULL；配合唯一约束保证同一会话只有一条 active
+    active_key: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, default=None
+    )
     started_by: Mapped[str] = mapped_column(String(64), default="")
     started_by_name: Mapped[str] = mapped_column(String(128), default="")
     started_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
@@ -50,6 +54,9 @@ class SoupSession(Model):
 
     __table_args__ = (
         Index("idx_suggar_play_soup_session_uni_status", "session_id", "status"),
+        UniqueConstraint(
+            "active_key", name="uq_suggar_play_soup_session_active_key"
+        ),
     )
 
 

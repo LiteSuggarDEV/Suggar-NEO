@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 
 from nonebot_plugin_orm import AsyncSession
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from .content import SoupCard
 from .models import (
@@ -100,7 +101,7 @@ async def _find_active(
         await session.execute(
             update(SoupSession)
             .where(SoupSession.id == row.id, SoupSession.status == STATUS_ACTIVE)
-            .values(status=STATUS_EXPIRED, ended_at=now)
+            .values(status=STATUS_EXPIRED, ended_at=now, active_key=None)
         )
         await session.commit()
         return None
@@ -193,12 +194,23 @@ async def start_soup(
             truth=card.truth,
             hints=json.dumps(list(card.hints), ensure_ascii=False),
             status=STATUS_ACTIVE,
+            active_key=session_id,
             started_by=starter_key,
             started_by_name=starter_name,
             started_at=moment,
         )
         session.add(row)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            #  别的进程抢先开了一局（active_key 唯一约束冲突）：回滚后返回已有的那条
+            await session.rollback()
+            active = await _find_active(
+                session, session_id, ttl_minutes=ttl_minutes, now=moment
+            )
+            if active is not None:
+                return active, False
+            raise
         await session.refresh(row)
         return row, True
 
@@ -217,7 +229,7 @@ async def finish_soup(
         await session.execute(
             update(SoupSession)
             .where(SoupSession.id == row.id, SoupSession.status == STATUS_ACTIVE)
-            .values(status=status, ended_at=moment)
+            .values(status=status, ended_at=moment, active_key=None)
         )
         await session.commit()
         await session.refresh(row)
